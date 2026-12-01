@@ -222,7 +222,7 @@ export default function TodayCard({ onOpenWeather }) {
         <p className="text-xs text-text/70 font-medium mt-1">{t("weather.asOf")}{observed}</p>
       )}
       {!tipTooOld && pack.data.tip?.text && (
-        <p className="text-sm text-text/70 font-medium leading-relaxed mt-2">{pack.data.tip.text}</p>
+        <p className={`text-sm font-medium leading-relaxed mt-2 rounded-lg ${pack.data.tip.code && pack.data.tip.code !== "neutral" ? "tip-alert text-text px-2 py-1" : "text-text/70"}`}>{pack.data.tip.text}</p>
       )}
       {tipTooOld && (
         <p className="text-xs text-text/70 font-medium leading-relaxed mt-2">{t("weather.tipHiddenOld")}</p>

@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
 
 const STORAGE_KEY = "ks_location";
 const GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search";
@@ -38,7 +38,7 @@ export function clearSavedLocation() {
  * t: the useLang() translate function (error text follows the live language).
  */
 export default function useLocation(t) {
-  const tr = typeof t === "function" ? t : () => "error";
+  const tr = useMemo(() => (typeof t === "function" ? t : () => "error"), [t]);
   const [location, setLocationState] = useState(() => readSavedLocation());
   const [locating, setLocating] = useState(false);
   const [searching, setSearching] = useState(false);

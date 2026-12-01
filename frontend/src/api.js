@@ -7,9 +7,11 @@
 
 export const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
-// /ask runs speech-to-text + AI + speech, and the free Render instance can
-// take ~50 s to wake up, so it gets a long budget. Screens' GETs are quick.
+// /v2/ask runs speech-to-text + AI, and the free Render instance can take
+// ~50 s to wake up, so it gets a long budget. Screens' GETs are quick.
 export const ASK_TIMEOUT_MS = 90_000;
+// The answer's speech is generated while the text is shown; allow for it.
+export const AUDIO_TIMEOUT_MS = 60_000;
 export const GET_TIMEOUT_MS = 20_000;
 
 export class ApiError extends Error {
@@ -27,6 +29,7 @@ export function errorCodeFromResponse(status, body) {
     (body && typeof body.detail === "object" && body.detail?.code) || body?.code || null;
   if (status === 429 || serverCode === "rate_limited") return "rateLimited";
   if (status === 413 || serverCode === "audio_too_large") return "tooLarge";
+  if (serverCode === "question_too_long") return "tooLong";
   return "server";
 }
 
@@ -59,36 +62,59 @@ export async function fetchWithTimeout(url, options = {}) {
   }
 }
 
+async function errorFrom(response) {
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    // not JSON
+  }
+  return new ApiError(errorCodeFromResponse(response.status, body), response.status);
+}
+
 /**
- * POST /ask. Resolves with the answer audio + turn metadata, or rejects
- * with an ApiError.
+ * POST /v2/ask: the answer TEXT, as soon as it is ready. The speech is
+ * fetched separately from `audioUrl` (see fetchAnswerAudio).
+ * formData carries `audio` (recording) or `question` (typed text).
  */
-export async function askQuestion(formData, { signal, fetchImpl, timeoutMs = ASK_TIMEOUT_MS } = {}) {
-  const response = await fetchWithTimeout(`${API_URL}/ask`, {
+export async function askV2(formData, { signal, fetchImpl, timeoutMs = ASK_TIMEOUT_MS } = {}) {
+  const response = await fetchWithTimeout(`${API_URL}/v2/ask`, {
     method: "POST",
     body: formData,
     signal,
     fetchImpl,
     timeoutMs,
   });
+  if (!response.ok) throw await errorFrom(response);
 
-  if (!response.ok) {
-    let body = null;
-    try {
-      body = await response.json();
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(errorCodeFromResponse(response.status, body), response.status);
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new ApiError("server", response.status);
   }
-
-  const audioBlob = await response.blob();
+  if (!body || typeof body.answer !== "string" || !body.answer.trim()) {
+    throw new ApiError("server", response.status);
+  }
   return {
-    audioBlob,
-    transcriptB64: response.headers.get("X-Transcript") || "",
-    answerB64: response.headers.get("X-Answer") || "",
-    turnType: response.headers.get("X-Turn-Type") || "answer",
-    clarifyReason: response.headers.get("X-Clarify-Reason") || "",
-    recordHistory: response.headers.get("X-Record-History") !== "0",
+    transcript: body.transcript || "",
+    answer: body.answer,
+    turnType: body.turn_type === "clarify" ? "clarify" : "answer",
+    clarifyReason: body.clarify_reason || "",
+    recordHistory: body.record_history !== false,
+    audioUrl: `${API_URL}${body.audio_url}`,
   };
+}
+
+/** GET an answer's MP3. Any failure rejects with ApiError("voice"). */
+export async function fetchAnswerAudio(url, { signal, fetchImpl, timeoutMs = AUDIO_TIMEOUT_MS } = {}) {
+  let response;
+  try {
+    response = await fetchWithTimeout(url, { signal, fetchImpl, timeoutMs });
+  } catch (err) {
+    if (err?.code === "cancelled") throw err;
+    throw new ApiError("voice");
+  }
+  if (!response.ok) throw new ApiError("voice", response.status);
+  return response.blob();
 }

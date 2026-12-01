@@ -41,6 +41,16 @@ export default defineConfig({
       workbox: {
         runtimeCaching: [
           {
+            // Self-hosted fonts: fetched only for scripts on screen, then
+            // kept for offline use. They never change for a given URL.
+            urlPattern: /\/assets\/.*\.woff2$/,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "fonts",
+              expiration: { maxEntries: 30, maxAgeSeconds: 365 * 24 * 3600 },
+            },
+          },
+          {
             // Cache ONLY the app shell ("/") with NetworkFirst.
             // Do NOT cache /ask or any backend API endpoint — API
             // responses must always be live, never a stale cached

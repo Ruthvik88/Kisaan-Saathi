@@ -14,8 +14,13 @@ export default {
         text: "#1a1c19",
       },
       fontFamily: {
-        display: ['"Plus Jakarta Sans"', "system-ui", "sans-serif"],
-        body: ['"Plus Jakarta Sans"', "system-ui", "sans-serif"],
+        // See index.css: Latin first, then each Indian script's Noto Sans.
+        display: ['"Plus Jakarta Sans Variable"', '"Noto Sans Telugu Variable"', '"Noto Sans Devanagari Variable"', '"Noto Sans Kannada Variable"', '"Noto Sans Tamil Variable"', "system-ui", "sans-serif"],
+        body: ['"Plus Jakarta Sans Variable"', '"Noto Sans Telugu Variable"', '"Noto Sans Devanagari Variable"', '"Noto Sans Kannada Variable"', '"Noto Sans Tamil Variable"', "system-ui", "sans-serif"],
+      },
+      screens: {
+        // Short phones (360x640 class): smaller mic.
+        short: { raw: "(max-height: 720px)" },
       },
     },
   },
