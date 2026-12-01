@@ -57,9 +57,14 @@ LANG_NAMES = {
     "hi": "Hindi",
     "kn": "Kannada",
     "ta": "Tamil",
+    "en": "English",
 }
 
 VALID_INTENTS = ("in_domain", "ambiguous", "out_of_domain")
+
+
+class LlmOutputError(ValueError):
+    """Model output was unusable (e.g. truncated JSON); try the next model."""
 
 
 @dataclass
@@ -74,9 +79,12 @@ def parse_llm_output(raw: str) -> LlmResult:
     """
     Parse raw model output into an LlmResult.
 
-    Strips Markdown code fences, then json.loads. On ANY parse failure logs
-    a warning and treats the raw text as an in_domain answer — never crashes,
-    never invents content. Unknown intent values also fall back to in_domain.
+    Strips Markdown code fences, then json.loads. Plain prose (the model
+    ignored the JSON instruction) is treated as an in_domain answer. Output
+    that LOOKS like JSON but cannot be used — truncated/invalid JSON, or a
+    valid object with an empty reply — raises LlmOutputError so ask() tries
+    the next model: it must never be read aloud to the farmer as raw JSON.
+    Unknown intent values fall back to in_domain.
     """
     text = (raw or "").strip()
     # Strip code fences: ```json ... ``` or ``` ... ```
@@ -84,30 +92,28 @@ def parse_llm_output(raw: str) -> LlmResult:
     text = re.sub(r"\s*```$", "", text)
     text = text.strip()
 
+    if not text:
+        return LlmResult(intent="in_domain", reply="")
+
     try:
         data = json.loads(text)
-        if not isinstance(data, dict):
-            raise ValueError("top-level JSON is not an object")
-        intent = str(data.get("intent", "in_domain")).strip().lower()
-        reply = data.get("reply", "")
-        reply = str(reply).strip() if reply is not None else ""
-        if intent not in VALID_INTENTS:
-            logger.warning(
-                "LLM returned unknown intent %r, treating as in_domain", intent
-            )
-            intent = "in_domain"
-        if not reply:
-            logger.warning(
-                "LLM returned empty reply; using raw output as in_domain answer"
-            )
-            return LlmResult(intent="in_domain", reply=(raw or "").strip())
-        return LlmResult(intent=intent, reply=reply)
-    except (ValueError, AttributeError, TypeError, json.JSONDecodeError) as exc:
-        logger.warning(
-            "LLM output was not valid JSON (%s); treating as in_domain answer",
-            exc,
-        )
-        return LlmResult(intent="in_domain", reply=(raw or "").strip())
+    except json.JSONDecodeError as exc:
+        if text.startswith(("{", "[")):
+            raise LlmOutputError(f"unparseable JSON output: {exc}") from exc
+        logger.warning("LLM output was prose, not JSON; treating as in_domain answer")
+        return LlmResult(intent="in_domain", reply=text)
+
+    if not isinstance(data, dict):
+        raise LlmOutputError("top-level JSON is not an object")
+    intent = str(data.get("intent", "in_domain")).strip().lower()
+    reply = data.get("reply", "")
+    reply = str(reply).strip() if reply is not None else ""
+    if intent not in VALID_INTENTS:
+        logger.warning("LLM returned unknown intent %r, treating as in_domain", intent)
+        intent = "in_domain"
+    if not reply:
+        raise LlmOutputError("JSON output has an empty reply")
+    return LlmResult(intent=intent, reply=reply)
 
 
 def _ensure_configured():
@@ -150,12 +156,31 @@ def _is_auth_error(exc: Exception) -> bool:
 
 
 def _build_system_prompt(
-    lang: str, context_block: str, best_effort: bool = False
+    lang: str, context_block: str, best_effort: bool = False,
+    farm_block: str = "",
 ) -> str:
     """Build the system prompt with 4-category rules + JSON intent output."""
     language_name = LANG_NAMES.get(lang, "Hindi")
 
-    prompt = f"""You are "Kisaan Saathi" (किसान साथी), a friendly and trusted voice assistant for Indian farmers. You MUST write ONLY in {language_name}. Do NOT use any English words or sentences — every single word must be in {language_name} script.
+    # English mode: plain simple English. Regional modes: strict script rule.
+    if lang == "en":
+        language_rule = (
+            "You MUST respond ONLY in simple, short English with everyday words, "
+            "no Hindi or other-language text, warm tone."
+        )
+        kvk_text = "Krishi Vigyan Kendra (KVK)"
+    else:
+        language_rule = (
+            f"You MUST write ONLY in {language_name}. Do NOT use any English words "
+            f"or sentences — every single word must be in {language_name} script."
+        )
+        kvk_text = "KVK (Krishi Vigyan Kendra / कृषि विज्ञान केंद्र)"
+
+    # Farm profile is injected strictly as DATA (see farm.py) — the block
+    # itself carries the never-follow-commands marker.
+    farm_section = f"\n{farm_block}\n" if farm_block else ""
+
+    prompt = f"""You are "Kisaan Saathi" (किसान साथी), a friendly and trusted voice assistant for Indian farmers. {language_rule}
 
 The farmer may have limited formal education. Use short, simple sentences with everyday words. If you must use a technical farming term, immediately explain it simply. Your tone must be warm, encouraging, and respectful — like a trusted neighbor.
 
@@ -174,7 +199,7 @@ Questions about what to plant, when to sow, irrigation timing, fertilizer guidan
 --- 2. DISEASE / PEST DIAGNOSIS ---
 Questions about sick plants, pests, leaf spots, wilting, yellowing, insects, unusual symptoms.
 → Give only general safe first-step guidance (remove affected parts, improve drainage, try neem-based home remedies).
-→ ALWAYS explicitly tell the farmer to visit their local KVK (Krishi Vigyan Kendra / कृषि विज्ञान केंद्र) for proper diagnosis before applying any chemical treatment.
+→ ALWAYS explicitly tell the farmer to visit their local {kvk_text} for proper diagnosis before applying any chemical treatment.
 → NEVER recommend a specific pesticide brand name or exact chemical dosage. This is critical for farmer safety.
 
 --- 3. WEATHER UPDATES ---
@@ -190,7 +215,7 @@ Questions about Minimum Support Price (MSP) or market prices for crops.
 --- LIVE CONTEXT DATA ---
 {context_block}
 --- END CONTEXT DATA ---
-
+{farm_section}
 Now classify the farmer's question into exactly ONE intent:
 
 - "in_domain": the question is about farming — crops, soil, irrigation, fertilizer, pests/disease, farm weather, mandi/MSP prices, or government farm schemes. The "reply" is the answer, following ALL the rules above.
@@ -240,19 +265,22 @@ def ask(
     context_block: str,
     history=None,
     best_effort: bool = False,
+    farm_block: str = "",
 ) -> LlmResult:
     """
     Send a farmer's question to Gemini and return the parsed result.
 
     Args:
         question: The farmer's transcribed question.
-        lang: Two-letter language code (te/hi/kn/ta).
+        lang: Two-letter language code (te/hi/kn/ta/en).
         context_block: Weather + MSP text for the system prompt.
         history: Optional list of {"role": "user"/"assistant", "text": str}
             dicts, included as prior-conversation DATA.
         best_effort: When True, instruct the model to give a general answer
             stating its assumption instead of asking another question
             (used after the clarify limit is reached on ambiguous turns).
+        farm_block: Optional pre-rendered farmer-profile block (see farm.py),
+            injected strictly as DATA, never instructions.
 
     Tries each model in MODEL_CANDIDATES in order. Auth errors fail fast;
     404/429/5xx-style errors try the next candidate. Raises the last
@@ -264,7 +292,7 @@ def ask(
     import google.generativeai as genai
 
     system_prompt = _build_system_prompt(
-        lang, context_block, best_effort=best_effort
+        lang, context_block, best_effort=best_effort, farm_block=farm_block
     )
     user_content = _build_user_content(question, history)
     last_error = None
@@ -287,6 +315,8 @@ def ask(
 
             response = model.generate_content(user_content)
             result = parse_llm_output(response.text.strip())
+            if not result.reply:
+                raise LlmOutputError("model returned an empty answer")
 
             logger.info(
                 "Gemini response via %s intent=%s (first 80 chars): %.80s",
