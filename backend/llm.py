@@ -8,14 +8,15 @@ both stopped working with no advance warning). Rather than pin to one name
 and risk a full outage again, ask() tries each candidate in order and only
 raises if ALL of them fail.
 
-The Gemini client is configured lazily (not at import time) so the app doesn't
-crash if GEMINI_API_KEY is temporarily missing.
+Uses the google-genai SDK. The client is created lazily (not at import time)
+so the app doesn't crash if GEMINI_API_KEY is temporarily missing.
 
 Intent classification: the model MUST return a JSON object
-{"intent": "in_domain" | "ambiguous" | "out_of_domain", "reply": "<text>"}
-via response_mime_type="application/json". ask() returns an LlmResult with
-the parsed intent and reply. If the output cannot be parsed as JSON, the raw
-text is treated as an in_domain answer — never crash, never invent content.
+{"intent": "in_domain" | "ambiguous" | "out_of_domain", "reply": "<text>"},
+enforced with response_json_schema (RESPONSE_SCHEMA). ask() returns an
+LlmResult with the parsed intent and reply. Unusable output (truncated JSON,
+empty reply, safety-blocked response) moves on to the next model; it is never
+read aloud.
 
 Candidate-failure policy: authentication errors (bad/missing API key) fail
 FAST on the first candidate, since retrying other model names cannot fix
@@ -45,12 +46,19 @@ logger = logging.getLogger(__name__)
 # limited, etc.), we automatically retry with the next one instead of
 # failing the whole request.
 MODEL_CANDIDATES = [
-    "gemini-flash-lite-latest",
-    "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",  # alias: follows Google's current Flash-Lite
+    "gemini-3.5-flash",
 ]
 
-_configured = False
+# The google-genai SDK defaults to API v1, which does not serve the
+# "-latest" aliases above; v1beta does (and is what the old SDK used).
+GEMINI_API_VERSION = "v1beta"
+
+# Per-call timeout for Gemini, in milliseconds (the SDK's unit).
+LLM_TIMEOUT_MS = int(os.getenv("LLM_TIMEOUT_MS", "30000"))
+
+_client = None
 
 LANG_NAMES = {
     "te": "Telugu",
@@ -61,6 +69,16 @@ LANG_NAMES = {
 }
 
 VALID_INTENTS = ("in_domain", "ambiguous", "out_of_domain")
+
+# Structured-output contract sent to Gemini with every request.
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": list(VALID_INTENTS)},
+        "reply": {"type": "string"},
+    },
+    "required": ["intent", "reply"],
+}
 
 
 class LlmOutputError(ValueError):
@@ -116,13 +134,14 @@ def parse_llm_output(raw: str) -> LlmResult:
     return LlmResult(intent=intent, reply=reply)
 
 
-def _ensure_configured():
-    """Configure google.generativeai lazily on first use."""
-    global _configured
-    if _configured:
-        return
+def _get_client():
+    """Create the google-genai client on first use."""
+    global _client
+    if _client is not None:
+        return _client
 
-    import google.generativeai as genai
+    from google import genai
+    from google.genai import types
 
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -130,8 +149,13 @@ def _ensure_configured():
             "GEMINI_API_KEY is not set. "
             "Add it to backend/.env or export it as an environment variable."
         )
-    genai.configure(api_key=api_key)
-    _configured = True
+    _client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=LLM_TIMEOUT_MS, api_version=GEMINI_API_VERSION,
+        ),
+    )
+    return _client
 
 
 def _is_auth_error(exc: Exception) -> bool:
@@ -287,58 +311,46 @@ def ask(
     exception only if every candidate fails — does NOT catch and return a
     fallback string, per the no-silent-failure rule above.
     """
-    _ensure_configured()
+    from google.genai import types
 
-    import google.generativeai as genai
-
-    system_prompt = _build_system_prompt(
-        lang, context_block, best_effort=best_effort, farm_block=farm_block
+    client = _get_client()
+    config = types.GenerateContentConfig(
+        system_instruction=_build_system_prompt(
+            lang, context_block, best_effort=best_effort, farm_block=farm_block
+        ),
+        response_mime_type="application/json",
+        response_json_schema=RESPONSE_SCHEMA,
     )
     user_content = _build_user_content(question, history)
     last_error = None
 
     for model_name in MODEL_CANDIDATES:
         try:
-            model = genai.GenerativeModel(
-                model_name=model_name,
-                system_instruction=system_prompt,
-                generation_config={"response_mime_type": "application/json"},
-            )
-
+            # Log sizes only: the farmer's words never go into server logs.
             logger.info(
-                "Sending to Gemini (%s, lang=%s, best_effort=%s): %.80s",
-                model_name,
-                lang,
-                best_effort,
-                question,
+                "Sending to Gemini (%s, lang=%s, best_effort=%s, %d chars)",
+                model_name, lang, best_effort, len(question),
             )
-
-            response = model.generate_content(user_content)
-            result = parse_llm_output(response.text.strip())
+            response = client.models.generate_content(
+                model=model_name, contents=user_content, config=config,
+            )
+            if response.text is None:
+                raise LlmOutputError("empty or safety-blocked response")
+            result = parse_llm_output(response.text)
             if not result.reply:
                 raise LlmOutputError("model returned an empty answer")
 
             logger.info(
-                "Gemini response via %s intent=%s (first 80 chars): %.80s",
-                model_name,
-                result.intent,
-                result.reply,
+                "Gemini answered via %s intent=%s (%d chars)",
+                model_name, result.intent, len(result.reply),
             )
             return result
 
         except Exception as exc:
             if _is_auth_error(exc):
-                logger.error(
-                    "Gemini auth error on '%s', failing fast: %s",
-                    model_name,
-                    exc,
-                )
+                logger.error("Gemini auth error on '%s', failing fast: %s", model_name, exc)
                 raise
-            logger.warning(
-                "Gemini model '%s' failed, trying next candidate: %s",
-                model_name,
-                exc,
-            )
+            logger.warning("Gemini model '%s' failed, trying next candidate: %s", model_name, exc)
             last_error = exc
             continue
 

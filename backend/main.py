@@ -1,7 +1,15 @@
 """
 FastAPI backend for Kisaan Saathi voice assistant.
 
-POST /ask flow:
+POST /v2/ask (current client) runs the same flow as /ask below, but returns
+JSON right after the answer text is ready:
+  {"transcript", "answer", "turn_type", "clarify_reason", "record_history",
+   "audio_url"}
+Speech is generated in a background thread meanwhile; the client fetches it
+from GET /v2/audio/{id}. A speech failure therefore never hides the answer
+text. /v2/ask also accepts a typed `question` instead of `audio` (no STT).
+
+POST /ask (legacy, kept for older cached clients) flow:
   1. Receive audio (webm) + lang + pincode + optional history/clarify_count
   2. Transcribe with Whisper verbose_json (stt.py) -> TranscriptionResult
   3. Assess reliability (confidence.py). If unreliable and under the clarify
@@ -40,11 +48,17 @@ import base64
 import json
 import logging
 import os
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -56,7 +70,7 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Kisaan Saathi API", version="1.1.0")
+app = FastAPI(title="Kisaan Saathi API", version="1.2.0")
 
 
 def _parse_allowed_origins(raw: str | None) -> list:
@@ -118,6 +132,9 @@ MAX_AUDIO_SIZE = 15 * 1024 * 1024  # 15 MB
 # Content-Length BEFORE the body is parsed, so an oversized upload is never
 # read into memory or spooled to disk.
 MAX_REQUEST_BYTES = MAX_AUDIO_SIZE + 64 * 1024
+ASK_PATHS = ("/ask", "/v2/ask")
+# Typed questions (v2): same cap as one history entry.
+MAX_QUESTION_CHARS = 500
 
 
 def _fail(status: int, code: str, message: str):
@@ -127,7 +144,7 @@ def _fail(status: int, code: str, message: str):
 
 @app.middleware("http")
 async def _limit_ask_body(request: Request, call_next):
-    if request.method == "POST" and request.url.path == "/ask":
+    if request.method == "POST" and request.url.path in ASK_PATHS:
         length = request.headers.get("content-length")
         try:
             too_big = length is not None and int(length) > MAX_REQUEST_BYTES
@@ -221,13 +238,13 @@ def weather_speech_endpoint(request: Request, lat: float = 12.97,
             detail="Weather data is unavailable right now. Please try again later.",
         )
     try:
-        from tts import synthesize
+        import speech
 
-        audio_buffer = synthesize(text=build_spoken_summary(pack, lang), lang=lang)
+        audio = speech.get_tts().synthesize(build_spoken_summary(pack, lang), lang)
     except Exception as exc:
         logger.error("Weather TTS failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=502, detail="Spoken weather is unavailable right now.")
-    return StreamingResponse(audio_buffer, media_type="audio/mpeg")
+    return Response(content=audio, media_type="audio/mpeg")
 
 
 @app.get("/msp")
@@ -316,46 +333,53 @@ def validate_history(history_str) -> list:
 def _b64(text: str) -> str:
     # CRITICAL: HTTP headers only support Latin-1. Telugu/Hindi/Kannada/Tamil
     # text is NOT Latin-1 safe. We base64-encode the UTF-8 bytes before
-    # setting them as header values.
-    #
-    # The frontend (TranscriptView.jsx) decodes via atob() -> Uint8Array ->
-    # TextDecoder("utf-8"). Both sides MUST use base64 — do NOT switch to
-    # urllib.parse.quote or any other encoding without updating the frontend
-    # to match, or transcripts will render as garbage.
+    # setting them as header values (legacy /ask only; /v2 returns JSON).
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
-async def _respond(transcript_text: str, spoken_text: str, lang: str,
-                   turn_type: str, clarify_reason: str | None = None,
-                   record_history: bool = True):
-    """Synthesize spoken_text (off the event loop) and build the response.
+@dataclass
+class Turn:
+    """What the assistant says back for one question."""
 
-    record_history=False sets X-Record-History: 0 so the client keeps this
-    turn (e.g. the give-up message after unreliable audio) out of the
-    follow-up conversation it sends back with the next question.
+    transcript: str
+    spoken: str
+    turn_type: str  # "answer" | "clarify"
+    clarify_reason: str | None = None  # low_confidence | ambiguous | out_of_domain
+    record_history: bool = True
+    # True for server-authored fixed messages, whose audio is cached.
+    static: bool = False
+
+
+def _synthesize(text: str, lang: str, static: bool) -> bytes:
+    """Blocking TTS through the configured provider (runs off the loop)."""
+    import speech
+
+    if static:
+        return speech.synthesize_static(text, lang)
+    return speech.get_tts().synthesize(text, lang)
+
+
+async def _respond(turn: Turn, lang: str):
+    """Legacy /ask response: MP3 body with base64 text headers.
+
+    X-Record-History: 0 tells the client to keep this turn (e.g. the give-up
+    message after unreliable audio) out of the conversation it sends back.
     """
     try:
-        from tts import synthesize
-
-        audio_buffer = await run_in_threadpool(synthesize, text=spoken_text, lang=lang)
+        audio = await run_in_threadpool(_synthesize, turn.spoken, lang, turn.static)
     except Exception as exc:
         logger.error("TTS failed: %s", exc, exc_info=True)
         _fail(502, "tts_failed", "Text-to-speech failed.")
 
     headers = {
-        "X-Transcript": _b64(transcript_text),
-        "X-Answer": _b64(spoken_text),
-        "X-Turn-Type": turn_type,
+        "X-Transcript": _b64(turn.transcript),
+        "X-Answer": _b64(turn.spoken),
+        "X-Turn-Type": turn.turn_type,
     }
-    if turn_type == "clarify" and clarify_reason:
-        headers["X-Clarify-Reason"] = clarify_reason
-    headers["X-Record-History"] = "1" if record_history else "0"
-
-    return StreamingResponse(
-        audio_buffer,
-        media_type="audio/mpeg",
-        headers=headers,
-    )
+    if turn.turn_type == "clarify" and turn.clarify_reason:
+        headers["X-Clarify-Reason"] = turn.clarify_reason
+    headers["X-Record-History"] = "1" if turn.record_history else "0"
+    return Response(content=audio, media_type="audio/mpeg", headers=headers)
 
 
 # Used when building the weather/MSP context itself crashes (e.g. a broken
@@ -379,6 +403,117 @@ async def _llm_answer(**kwargs):
         _fail(502, "llm_failed", "AI answer generation failed.")
 
 
+@dataclass
+class _AskInputs:
+    lang: str
+    clarify_count: int
+    conversation: list
+    lat: float | None
+    lon: float | None
+    farm_block: str
+
+
+def _parse_inputs(lang, clarify_count, history, lat, lon, farm_profile) -> _AskInputs:
+    """Validate the form fields shared by /ask and /v2/ask."""
+    if lang not in VALID_LANGS:
+        _fail(400, "invalid_lang",
+              f"Invalid language '{lang}'. Must be one of: {', '.join(sorted(VALID_LANGS))}")
+    try:
+        clarify_count = int(clarify_count)
+    except (TypeError, ValueError):
+        clarify_count = 0
+    clarify_count = max(0, min(5, clarify_count))
+
+    # Invalid history / location / profile fields are IGNORED, never 500.
+    from farm import farm_context_block, parse_optional_coord, sanitize_farm_profile
+
+    return _AskInputs(
+        lang=lang,
+        clarify_count=clarify_count,
+        conversation=validate_history(history),
+        lat=parse_optional_coord(lat, "lat", -90.0, 90.0),
+        lon=parse_optional_coord(lon, "lon", -180.0, 180.0),
+        farm_block=farm_context_block(sanitize_farm_profile(farm_profile)),
+    )
+
+
+async def _read_audio(audio: UploadFile) -> bytes:
+    audio_bytes = await audio.read()
+    if not audio_bytes:
+        _fail(400, "audio_empty", "Audio file is empty.")
+    if len(audio_bytes) > MAX_AUDIO_SIZE:
+        _fail(413, "audio_too_large", "Recording is too large. Please ask a shorter question.")
+    return audio_bytes
+
+
+async def _run_turn(inp: _AskInputs, audio_bytes: bytes | None = None,
+                    question: str | None = None) -> Turn:
+    """STT (unless the question was typed) -> reliability gate -> LLM -> Turn."""
+    from context import build_context_string
+
+    if question is not None:
+        transcript = question
+        try:
+            context_block = await run_in_threadpool(
+                build_context_string, lat=inp.lat, lon=inp.lon)
+        except Exception as exc:
+            logger.error("Context build failed: %s", exc, exc_info=True)
+            context_block = _CONTEXT_FALLBACK
+        logger.info("Typed question received (%s, %d chars)", inp.lang, len(transcript))
+    else:
+        import speech
+
+        # Speech-to-text and the weather/MSP context run in parallel. Context
+        # is cheap (cached weather + local JSON); if the transcript turns out
+        # unreliable it is simply unused.
+        stt_out, context_block = await asyncio.gather(
+            run_in_threadpool(lambda: speech.get_stt().transcribe(audio_bytes, inp.lang)),
+            run_in_threadpool(build_context_string, lat=inp.lat, lon=inp.lon),
+            return_exceptions=True,
+        )
+        if isinstance(stt_out, Exception):
+            logger.error("STT failed: %s", stt_out, exc_info=stt_out)
+            _fail(502, "stt_failed", "Speech-to-text failed.")
+        if isinstance(context_block, Exception):
+            logger.error("Context build failed: %s", context_block, exc_info=context_block)
+            context_block = _CONTEXT_FALLBACK
+
+        transcript = stt_out.text or ""
+        # Length only: transcripts are the farmer's own words, keep them out of logs.
+        logger.info("Transcript received (%s, %d chars)", inp.lang, len(transcript))
+
+        # Reliability gate: unreliable transcripts NEVER reach the LLM.
+        from confidence import assess_transcription
+
+        assessment = assess_transcription(stt_out)
+        if not assessment.reliable:
+            from clarify_messages import get_give_up_message, get_repeat_message
+
+            logger.info("Unreliable transcript (reason=%s, clarify_count=%d)",
+                        assessment.reason, inp.clarify_count)
+            if inp.clarify_count < MAX_CLARIFY_TURNS:
+                return Turn(transcript, get_repeat_message(inp.lang, inp.clarify_count),
+                            "clarify", "low_confidence", static=True)
+            # Limit reached: final polite message, kept out of history.
+            return Turn(transcript, get_give_up_message(inp.lang), "answer",
+                        record_history=False, static=True)
+
+    llm_args = dict(question=transcript, lang=inp.lang, context_block=context_block,
+                    history=inp.conversation, farm_block=inp.farm_block)
+    result = await _llm_answer(**llm_args)
+    logger.info("LLM intent=%s (%s, %d chars)", result.intent, inp.lang, len(result.reply))
+
+    if result.intent in ("ambiguous", "out_of_domain"):
+        if inp.clarify_count < MAX_CLARIFY_TURNS:
+            return Turn(transcript, result.reply, "clarify", result.intent)
+        if result.intent == "ambiguous":
+            # Limit reached: one best-effort answer that states its assumption.
+            best = await _llm_answer(**llm_args, best_effort=True)
+            return Turn(transcript, best.reply, "answer")
+    # in_domain, out_of_domain at the limit, or (defensively) anything else.
+    return Turn(transcript, result.reply, "answer")
+
+
 @app.post("/ask")
 @limiter.limit(RATE_LIMIT_ASK)
 async def ask_endpoint(
@@ -393,122 +528,114 @@ async def ask_endpoint(
     lon: str | None = Form(None),
     farm_profile: str | None = Form(None),
 ):
-    # --- Validate language ---
-    if lang not in VALID_LANGS:
-        _fail(400, "invalid_lang",
-              f"Invalid language '{lang}'. Must be one of: {', '.join(sorted(VALID_LANGS))}")
+    """Legacy endpoint: one MP3 response with base64 text headers."""
+    inp = _parse_inputs(lang, clarify_count, history, lat, lon, farm_profile)
+    turn = await _run_turn(inp, audio_bytes=await _read_audio(audio))
+    return await _respond(turn, inp.lang)
 
-    # --- Clamp clarify_count into 0..5 ---
+
+# --- Text-first v2 -----------------------------------------------------------
+
+class AudioStore:
+    """Short-lived, size-capped map of audio id -> pending speech job.
+
+    In memory, so it assumes one server process (Render's single instance).
+    Ids are random and unguessable; entries expire after ttl_seconds.
+    """
+
+    def __init__(self, ttl_seconds: float = 600, max_items: int = 200,
+                 clock=time.monotonic):
+        self._ttl = ttl_seconds
+        self._max = max_items
+        self._clock = clock
+        self._items: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _purge(self):
+        cutoff = self._clock() - self._ttl
+        while self._items:
+            created, _ = next(iter(self._items.values()))
+            if created >= cutoff:
+                break
+            self._items.popitem(last=False)
+
+    def put(self, value) -> str:
+        audio_id = secrets.token_urlsafe(16)
+        with self._lock:
+            self._purge()
+            while len(self._items) >= self._max:
+                self._items.popitem(last=False)
+            self._items[audio_id] = (self._clock(), value)
+        return audio_id
+
+    def get(self, audio_id: str):
+        with self._lock:
+            self._purge()
+            entry = self._items.get(audio_id)
+        return entry[1] if entry else None
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+
+    def __len__(self):
+        return len(self._items)
+
+
+audio_store = AudioStore()
+# Speech jobs run here so they outlive the /v2/ask request that started them.
+_tts_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tts")
+TTS_WAIT_SECONDS = 60
+
+
+@app.post("/v2/ask")
+@limiter.limit(RATE_LIMIT_ASK)
+async def ask_v2_endpoint(
+    request: Request,
+    lang: str = Form(...),
+    audio: UploadFile | None = File(None),
+    question: str | None = Form(None),
+    history: str | None = Form(None),
+    clarify_count: int = Form(0),
+    lat: str | None = Form(None),
+    lon: str | None = Form(None),
+    farm_profile: str | None = Form(None),
+):
+    """Answer text first (JSON); the speech follows at audio_url."""
+    inp = _parse_inputs(lang, clarify_count, history, lat, lon, farm_profile)
+
+    typed = (question or "").strip()
+    if typed:
+        if len(typed) > MAX_QUESTION_CHARS:
+            _fail(400, "question_too_long", "Question is too long.")
+        turn = await _run_turn(inp, question=typed)
+    elif audio is not None:
+        turn = await _run_turn(inp, audio_bytes=await _read_audio(audio))
+    else:
+        _fail(400, "question_missing", "Send a recording or a typed question.")
+
+    job = _tts_executor.submit(_synthesize, turn.spoken, inp.lang, turn.static)
+    audio_id = audio_store.put(job)
+    return {
+        "transcript": turn.transcript,
+        "answer": turn.spoken,
+        "turn_type": turn.turn_type,
+        "clarify_reason": turn.clarify_reason if turn.turn_type == "clarify" else None,
+        "record_history": turn.record_history,
+        "audio_url": f"/v2/audio/{audio_id}",
+    }
+
+
+@app.get("/v2/audio/{audio_id}")
+async def audio_v2_endpoint(audio_id: str):
+    """The MP3 for a /v2/ask answer. Waits for the speech job if needed."""
+    job = audio_store.get(audio_id)
+    if job is None:
+        _fail(404, "audio_not_found", "This answer's audio has expired.")
     try:
-        clarify_count = int(clarify_count)
-    except (TypeError, ValueError):
-        clarify_count = 0
-    clarify_count = max(0, min(5, clarify_count))
-
-    # --- Validate history (never 500s on bad history) ---
-    conversation = validate_history(history)
-
-    # --- Optional farm location + profile (invalid fields are IGNORED) ---
-    from farm import farm_context_block, parse_optional_coord, sanitize_farm_profile
-
-    farm_lat = parse_optional_coord(lat, "lat", -90.0, 90.0)
-    farm_lon = parse_optional_coord(lon, "lon", -180.0, 180.0)
-    profile = sanitize_farm_profile(farm_profile)
-    farm_block = farm_context_block(profile)
-
-    # --- Read and validate audio ---
-    audio_bytes = await audio.read()
-
-    if not audio_bytes:
-        _fail(400, "audio_empty", "Audio file is empty.")
-
-    if len(audio_bytes) > MAX_AUDIO_SIZE:
-        _fail(413, "audio_too_large", "Recording is too large. Please ask a shorter question.")
-
-    # --- Steps 1 + 3 in parallel: speech-to-text and weather/MSP context ---
-    # Context is cheap (cached weather + local JSON), so fetching it while
-    # Whisper runs removes it from the critical path. If the transcript turns
-    # out unreliable the context is simply unused.
-    from context import build_context_string
-    from stt import transcribe
-
-    stt_out, context_block = await asyncio.gather(
-        run_in_threadpool(transcribe, audio_bytes, lang=lang),
-        run_in_threadpool(build_context_string, lat=farm_lat, lon=farm_lon),
-        return_exceptions=True,
-    )
-    if isinstance(stt_out, Exception):
-        logger.error("STT failed: %s", stt_out, exc_info=stt_out)
-        _fail(502, "stt_failed", "Speech-to-text failed.")
-    if isinstance(context_block, Exception):
-        logger.error("Context build failed: %s", context_block, exc_info=context_block)
-        context_block = _CONTEXT_FALLBACK
-
-    result = stt_out
-    transcript = result.text or ""
-    # Length only: transcripts are the farmer's own words, keep them out of logs.
-    logger.info("Transcript received (%s, %d chars)", lang, len(transcript))
-
-    # --- Step 2: Reliability gate — unreliable transcripts NEVER reach the LLM ---
-    from confidence import assess_transcription
-
-    assessment = assess_transcription(result)
-
-    if not assessment.reliable:
-        from clarify_messages import get_give_up_message, get_repeat_message
-
-        logger.info(
-            "Unreliable transcript (reason=%s, clarify_count=%d)",
-            assessment.reason,
-            clarify_count,
-        )
-        if clarify_count < MAX_CLARIFY_TURNS:
-            repeat_text = get_repeat_message(lang, clarify_count)
-            return await _respond(
-                transcript, repeat_text, lang,
-                turn_type="clarify", clarify_reason="low_confidence",
-            )
-        # Limit reached: final polite message, no more questions.
-        give_up_text = get_give_up_message(lang)
-        return await _respond(transcript, give_up_text, lang, turn_type="answer",
-                              record_history=False)
-
-    # --- Step 4: Get LLM intent + reply ---
-    llm_result = await _llm_answer(
-        question=transcript,
-        lang=lang,
-        context_block=context_block,
-        history=conversation,
-        farm_block=farm_block,
-    )
-
-    logger.info("LLM intent=%s (%s, %d chars)", llm_result.intent, lang, len(llm_result.reply))
-
-    # --- Step 5: Map intent -> turn type ---
-    if llm_result.intent == "in_domain":
-        return await _respond(transcript, llm_result.reply, lang, turn_type="answer")
-
-    if llm_result.intent in ("ambiguous", "out_of_domain"):
-        if clarify_count < MAX_CLARIFY_TURNS:
-            return await _respond(
-                transcript, llm_result.reply, lang,
-                turn_type="clarify", clarify_reason=llm_result.intent,
-            )
-        # Limit reached.
-        if llm_result.intent == "ambiguous":
-            # One best-effort attempt: answer generally, stating assumptions.
-            best = await _llm_answer(
-                question=transcript,
-                lang=lang,
-                context_block=context_block,
-                history=conversation,
-                best_effort=True,
-                farm_block=farm_block,
-            )
-            return await _respond(transcript, best.reply, lang, turn_type="answer")
-        # out_of_domain at the limit: return the redirect as a final answer.
-        return await _respond(transcript, llm_result.reply, lang, turn_type="answer")
-
-    # Defensive: unknown intent (should not happen — llm.py normalizes).
-    logger.warning("Unknown LLM intent %r, returning reply as answer", llm_result.intent)
-    return await _respond(transcript, llm_result.reply, lang, turn_type="answer")
+        audio = await asyncio.wait_for(asyncio.wrap_future(job), timeout=TTS_WAIT_SECONDS)
+    except Exception as exc:
+        logger.error("TTS failed: %s", exc, exc_info=True)
+        _fail(502, "tts_failed", "Text-to-speech failed.")
+    return Response(content=audio, media_type="audio/mpeg",
+                    headers={"Cache-Control": "private, max-age=600"})

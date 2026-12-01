@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, askQuestion, errorCodeFromResponse, fetchWithTimeout } from "./api.js";
+import {
+  API_URL, ApiError, askV2, errorCodeFromResponse, fetchAnswerAudio, fetchWithTimeout,
+} from "./api.js";
 
 // A fetch stand-in that never resolves on its own: it only settles when its
 // AbortSignal fires, exactly like a real hung request.
@@ -34,6 +36,10 @@ describe("errorCodeFromResponse", () => {
     expect(errorCodeFromResponse(429, null)).toBe("rateLimited");
   });
 
+  it("maps an over-long typed question to tooLong", () => {
+    expect(errorCodeFromResponse(400, { detail: { code: "question_too_long" } })).toBe("tooLong");
+  });
+
   it("maps upstream failures and unknown bodies to server", () => {
     expect(errorCodeFromResponse(502, { detail: { code: "stt_failed" } })).toBe("server");
     expect(errorCodeFromResponse(500, null)).toBe("server");
@@ -65,33 +71,59 @@ describe("fetchWithTimeout", () => {
   });
 });
 
-describe("askQuestion", () => {
-  it("returns the audio and decoded turn metadata", async () => {
-    const fetchImpl = async () => audioResponse({
-      "X-Transcript": "dHJhbnNjcmlwdA==",
-      "X-Answer": "YW5zd2Vy",
-      "X-Turn-Type": "clarify",
-      "X-Clarify-Reason": "ambiguous",
+describe("askV2", () => {
+  const body = {
+    transcript: "गेहूं कब बोएं?",
+    answer: "नवंबर में।",
+    turn_type: "clarify",
+    clarify_reason: "ambiguous",
+    record_history: true,
+    audio_url: "/v2/audio/abc",
+  };
+
+  it("returns the answer text and an absolute audio URL", async () => {
+    const out = await askV2(new FormData(), { fetchImpl: async () => jsonResponse(body, 200) });
+    expect(out).toEqual({
+      transcript: "गेहूं कब बोएं?",
+      answer: "नवंबर में।",
+      turnType: "clarify",
+      clarifyReason: "ambiguous",
+      recordHistory: true,
+      audioUrl: `${API_URL}/v2/audio/abc`,
     });
-    const out = await askQuestion(new FormData(), { fetchImpl });
-    expect(out.transcriptB64).toBe("dHJhbnNjcmlwdA==");
-    expect(out.answerB64).toBe("YW5zd2Vy");
-    expect(out.turnType).toBe("clarify");
-    expect(out.clarifyReason).toBe("ambiguous");
-    expect(out.recordHistory).toBe(true);
-    expect(out.audioBlob.size).toBeGreaterThan(0);
   });
 
-  it("marks turns the server says must not enter history", async () => {
-    const fetchImpl = async () => audioResponse({ "X-Turn-Type": "answer", "X-Record-History": "0" });
-    const out = await askQuestion(new FormData(), { fetchImpl });
-    expect(out.recordHistory).toBe(false);
+  it("posts to /v2/ask", async () => {
+    let seenUrl = "";
+    const fetchImpl = async (url) => { seenUrl = url; return jsonResponse(body, 200); };
+    await askV2(new FormData(), { fetchImpl });
+    expect(seenUrl).toBe(`${API_URL}/v2/ask`);
+  });
+
+  it("treats a reply without answer text as a server error", async () => {
+    const err = await askV2(new FormData(), {
+      fetchImpl: async () => jsonResponse({ ...body, answer: "" }, 200),
+    }).catch((e) => e);
+    expect(err.code).toBe("server");
   });
 
   it("throws an ApiError with a localizable code on server errors", async () => {
     const fetchImpl = async () => jsonResponse({ detail: { code: "llm_failed", message: "x" } }, 502);
-    const err = await askQuestion(new FormData(), { fetchImpl }).catch((e) => e);
+    const err = await askV2(new FormData(), { fetchImpl }).catch((e) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err.code).toBe("server");
+  });
+});
+
+describe("fetchAnswerAudio", () => {
+  it("returns the MP3 blob", async () => {
+    const blob = await fetchAnswerAudio("/a", { fetchImpl: async () => audioResponse() });
+    expect(blob.size).toBeGreaterThan(0);
+  });
+
+  it("rejects with a voice code when speech failed on the server", async () => {
+    const fetchImpl = async () => jsonResponse({ detail: { code: "tts_failed" } }, 502);
+    const err = await fetchAnswerAudio("/a", { fetchImpl }).catch((e) => e);
+    expect(err.code).toBe("voice");
   });
 });

@@ -281,21 +281,16 @@ def test_json_with_empty_reply_raises():
 
 
 def test_ask_tries_next_model_when_output_is_unusable(monkeypatch):
-    import google.generativeai as genai
-
     outputs = {
         llm.MODEL_CANDIDATES[0]: '{"intent": "in_domain", "reply": "आज',
         llm.MODEL_CANDIDATES[1]: '{"intent": "in_domain", "reply": "ठीक है।"}',
     }
 
-    class FakeModel:
-        def __init__(self, model_name, **kwargs):
-            self.model_name = model_name
+    class FakeModels:
+        def generate_content(self, *, model, contents, config=None):
+            return type("R", (), {"text": outputs[model]})()
 
-        def generate_content(self, content):
-            return type("R", (), {"text": outputs[self.model_name]})()
-
-    monkeypatch.setattr(llm, "_ensure_configured", lambda: None)
-    monkeypatch.setattr(genai, "GenerativeModel", FakeModel)
+    fake_client = type("C", (), {"models": FakeModels()})()
+    monkeypatch.setattr(llm, "_get_client", lambda: fake_client)
     result = llm.ask("सवाल", "hi", "CTX")
     assert result.reply == "ठीक है।"

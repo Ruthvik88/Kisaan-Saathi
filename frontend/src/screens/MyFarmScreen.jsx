@@ -28,7 +28,7 @@ export default function MyFarmScreen({ onBack, onNavigate }) {
   const [other, setOther] = useState("");
   const [land, setLand] = useState("");
   const [irrigation, setIrrigation] = useState("");
-  const [location, setLocation] = useState(() => readSavedLocation());
+  const [location] = useState(() => readSavedLocation());
   // "list" (crops on the field) -> "detail" (one crop) / "form" (add crops).
   const [view, setView] = useState("list");
   const [selected, setSelected] = useState(null);

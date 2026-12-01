@@ -26,6 +26,8 @@ const SCRIPTS = {
   kn: /[\u0C80-\u0CFF]/,
   ta: /[\u0B80-\u0BFF]/,
 };
+// U+0C00 (first Telugu code point) is a combining mark; as a range bound it is intended.
+// eslint-disable-next-line no-misleading-character-class
 const INDIC_ANY = /[\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0CFF]/;
 
 // Brand names, units and symbols allowed to appear without script text.

@@ -2,18 +2,6 @@ import React, { useEffect } from "react";
 import { useLang } from "../i18n/LanguageContext.jsx";
 
 const ICONS = {
-  ask: (
-    <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zM17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
-  ),
-  weather: (
-    <path d="M12 7c-2.76 0-5 2.24-5 5 0 .65.13 1.26.36 1.83l-2.2 2.2c-.93-.9-1.51-2.13-1.66-3.5C2.6 12.46 2 11.78 2 11c0-1.1.9-2 2-2h.28C4.9 6.35 7.7 4.5 11 4.5c.34 0 .68.03 1 .08V3h2v2.17c2.59.66 4.5 3.01 4.5 5.83 0 3.31-2.69 6-6 6-.34 0-.68-.03-1-.08v1.58c.34.05.66.08 1 .08 4.42 0 8-3.58 8-8s-3.58-8-8-8z" />
-  ),
-  mandi: (
-    <path d="M20 4H4v2h16V4zm1 10v-2l-1-5H4l-1 5v2h1v6h10v-6h4v6h2v-6h1zm-9 4H6v-4h6v4zm-6-10h12l.7 3H4.3L5 6z" />
-  ),
-  farm: (
-    <path d="M12 21c-4.97 0-9-4.03-9-9 0-4.42 3.2-8.09 7.41-8.83.26-.05.49.16.44.42-.05.22-.25.38-.47.38-.2 0-.38-.13-.44-.32C6.19 4.35 5 6.6 5 9c0 3.87 3.13 7 7 7s7-3.13 7-7c0-.55-.06-1.08-.18-1.59-.09-.36.14-.73.51-.78.37-.05.71.17.8.54.13.61.19 1.24.19 1.83 0 4.97-4.03 9-9 9zm-1-4h2v-3h3v-2h-3V9h-2v3H8v2h3v3z" />
-  ),
   language: (
     <path d="M12.87 15.07l-2.54-2.51 2.51-2.52c.2-.2.2-.51 0-.71s-.51-.2-.71 0l-2.51 2.52-2.51-2.52c-.2-.2-.51-.2-.71 0s-.2.51 0 .71l2.51 2.52-2.51 2.51c-.2.2-.2.51 0 .71.1.1.23.15.35.15s.26-.05.36-.15l2.51-2.51 2.54 2.51c.1.1.23.15.35.15s.26-.05.36-.15c.2-.2.2-.51 0-.71zM11.5 2C6.81 2 3 5.81 3 10.5S6.81 19 11.5 19h.5v2.5c0 .28.22.5.5.5.14 0 .27-.06.36-.15l4.41-4.41c.2-.2.2-.51 0-.71l-4.41-4.41c-.09-.09-.22-.15-.36-.15-.28 0-.5.22-.5.5V15h-.5C7.36 15 4 11.64 4 7.5S7.36 2 11.5 2H12v3h-.5z" />
   ),
@@ -29,7 +17,9 @@ const ICONS = {
 };
 
 /**
- * HamburgerMenu: slide-in drawer. Backdrop click, Escape, item tap close it.
+ * HamburgerMenu: slide-in drawer for the less frequent destinations
+ * (language, help, install); the main ones are in the bottom tab bar.
+ * Backdrop click, Escape, item tap close it.
  * Body scroll is locked while open.
  */
 export default function HamburgerMenu({ open, onClose, onNavigate, canInstall, onInstall }) {
@@ -51,10 +41,6 @@ export default function HamburgerMenu({ open, onClose, onNavigate, canInstall, o
   if (!open) return null;
 
   const items = [
-    { id: "idle", icon: "ask", label: t("menu.ask"), sub: t("menu.askSub") },
-    { id: "weather", icon: "weather", label: t("menu.weather"), sub: t("menu.weatherSub") },
-    { id: "mandi", icon: "mandi", label: t("menu.mandi"), sub: t("menu.mandiSub") },
-    { id: "farm", icon: "farm", label: t("menu.farm"), sub: t("menu.farmSub") },
     { id: "language", icon: "language", label: t("menu.language"), sub: t("menu.languageSub") },
     { id: "help", icon: "help", label: t("menu.help"), sub: t("menu.helpSub") },
   ];
@@ -96,12 +82,7 @@ export default function HamburgerMenu({ open, onClose, onNavigate, canInstall, o
                 <svg className="w-6 h-6 text-primary" fill="currentColor" viewBox="0 0 24 24">{ICONS[item.icon]}</svg>
               </span>
               <span className="flex flex-col min-w-0">
-                <span className="text-base font-bold text-text leading-tight flex items-center gap-2">
-                  {item.label}
-                  {item.id === "mandi" && (
-                    <span className="text-xs font-extrabold bg-accent/40 text-primary px-2 py-0.5 rounded-full tracking-wide">BETA</span>
-                  )}
-                </span>
+                <span className="text-base font-bold text-text leading-tight">{item.label}</span>
                 {item.sub !== item.label && (
                   <span className="text-xs text-text/70 font-medium">{item.sub}</span>
                 )}
