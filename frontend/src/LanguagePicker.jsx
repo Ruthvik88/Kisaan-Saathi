@@ -8,6 +8,7 @@ export const LANGUAGES = [
   { code: "hi", native: "हिंदी", english: "Hindi", flag: "🇮🇳" },
   { code: "kn", native: "ಕನ್ನಡ", english: "Kannada", flag: "🇮🇳" },
   { code: "ta", native: "தமிழ்", english: "Tamil", flag: "🇮🇳" },
+  { code: "en", native: "English", english: "English", flag: "🇮🇳" },
 ];
 
 /**
@@ -33,7 +34,7 @@ export default function LanguagePicker({ value, onChange }) {
                 ${
                   isSelected
                     ? "bg-accent text-primary border-2 border-primary shadow-sm"
-                    : "text-text/60 hover:text-text/80 hover:bg-surface-dark border-2 border-transparent"
+                    : "text-text/70 hover:text-text/80 hover:bg-surface-dark border-2 border-transparent"
                 }
               `}
             >

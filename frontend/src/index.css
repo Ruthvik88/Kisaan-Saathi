@@ -73,6 +73,26 @@ body {
   50% { transform: scaleY(1); }
 }
 
+/* Motion off for users who prefer reduced motion (vestibular disorders,
+   older users). State is still shown: the recording mic keeps its static
+   glow, loading keeps its dashed ring. */
+@media (prefers-reduced-motion: reduce) {
+  .wave-bar,
+  .mic-glow-recording,
+  .loading-ring,
+  .fade-in,
+  .animate-spin,
+  .animate-pulse {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* ── Dashed loading ring ──────────────────────────────────── */
 
 .loading-ring {
@@ -113,3 +133,21 @@ body {
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #d4d0c8; border-radius: 99px; }
+
+/* ── Short-screen fit (360x640 phones) ───────────────────────
+   The mic button is NOT editable (VoiceRecorder.jsx is frozen), so it is
+   shrunk here with a scoped ID rule. ID specificity beats Tailwind classes.
+   Decorative dots + example chip hide on short screens via .hide-on-short. */
+
+@media (max-height: 720px) {
+  #mic-record-button {
+    width: 8.5rem;
+    height: 8.5rem;
+  }
+}
+
+@media (max-height: 759px) {
+  .hide-on-short {
+    display: none;
+  }
+}

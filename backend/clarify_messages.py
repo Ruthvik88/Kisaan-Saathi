@@ -37,6 +37,11 @@ REPEAT_MESSAGES = {
         "உங்கள் குரல் சரியாகக் கேட்கவில்லை. கொஞ்சம் மெதுவாக, தெளிவாக மீண்டும் கேளுங்கள்.",
         "எனக்கு சரியாகக் கேட்கவில்லை. தயவுசெய்து பொத்தானை அழுத்தி மீண்டும் கேளுங்கள்.",
     ],
+    "en": [
+        "Sorry, I did not catch that. Please say it again.",
+        "Your voice was not clear. Please speak slowly and clearly, then repeat.",
+        "I could not hear you well. Please hold the button and ask again.",
+    ],
 }
 
 GIVE_UP_MESSAGES = {
@@ -59,6 +64,11 @@ GIVE_UP_MESSAGES = {
         "மன்னிக்கவும், உங்கள் கேள்வியை என்னால் புரிந்துகொள்ள முடியவில்லை. "
         "தயவுசெய்து சிறிது நேரம் கழித்து மீண்டும் முயற்சி செய்யுங்கள், "
         "அல்லது உங்கள் அருகிலுள்ள வேளாண் அறிவியல் நிலையத்தில் ஆலோசனை பெறுங்கள்."
+    ),
+    "en": (
+        "Sorry, I cannot understand your question. "
+        "Please try again later, "
+        "or ask at your nearest Krishi Vigyan Kendra (KVK)."
     ),
 }
 

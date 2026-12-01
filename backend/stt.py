@@ -149,7 +149,7 @@ def transcribe(audio_bytes: bytes, lang: str = "hi") -> TranscriptionResult:
     Args:
         audio_bytes: Raw bytes of the audio file (e.g. WebM).
         lang: Two-letter ISO language code used as a Whisper language hint.
-              Whisper supports te, hi, kn, ta with the same codes directly.
+              Whisper supports te, hi, kn, ta, en with the same codes directly.
 
     Returns:
         TranscriptionResult with the transcript text plus decoding metrics.

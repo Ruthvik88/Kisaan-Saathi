@@ -9,8 +9,8 @@ export default defineConfig({
       registerType: "autoUpdate",
       includeAssets: ["favicon.ico", "apple-touch-icon.png"],
       manifest: {
-        name: "Kisan Saathi",
-        short_name: "Kisan Saathi",
+        name: "Kisaan Saathi",
+        short_name: "Kisaan Saathi",
         description:
           "Voice assistant for Indian farmers — ask farming questions in your language",
         theme_color: "#2d5a27",

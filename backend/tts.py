@@ -15,7 +15,8 @@ def synthesize(text: str, lang: str = "hi") -> io.BytesIO:
 
     Args:
         text: The text to speak.
-        lang: Two-letter code. gTTS supports te, hi, kn, ta directly.
+        lang: Two-letter code. gTTS supports te, hi, kn, ta, en directly.
+            English uses tld="co.in" for an Indian-accent voice.
 
     Returns:
         BytesIO buffer with MP3 audio, seeked to position 0.
@@ -23,7 +24,10 @@ def synthesize(text: str, lang: str = "hi") -> io.BytesIO:
     Raises:
         Any gTTS exception — intentionally not caught here.
     """
-    tts = gTTS(text=text, lang=lang, slow=False)
+    if lang == "en":
+        tts = gTTS(text=text, lang="en", tld="co.in", slow=False)
+    else:
+        tts = gTTS(text=text, lang=lang, slow=False)
 
     audio_buffer = io.BytesIO()
     tts.write_to_fp(audio_buffer)

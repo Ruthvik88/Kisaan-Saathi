@@ -30,7 +30,7 @@ def _install_mocks(monkeypatch):
     monkeypatch.setattr(
         llm,
         "ask",
-        lambda question, lang, context_block, history=None, best_effort=False: LlmResult(
+        lambda question, lang, context_block, history=None, best_effort=False, farm_block="": LlmResult(
             intent="in_domain", reply="आज मौसम साफ रहेगा।"
         ),
     )
@@ -38,7 +38,7 @@ def _install_mocks(monkeypatch):
         tts, "synthesize", lambda text, lang="hi": io.BytesIO(b"fake-audio-bytes")
     )
     monkeypatch.setattr(
-        ctx, "build_context_string", lambda: "WEATHER: test\n\nMSP: test"
+        ctx, "build_context_string", lambda lat=None, lon=None: "WEATHER: test\n\nMSP: test"
     )
 
 

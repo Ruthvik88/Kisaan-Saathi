@@ -1,106 +1,97 @@
 """
-Context builder: live weather (Open-Meteo, free, no API key) + hardcoded MSP
-price data from msp_data.json.
+Context builder for the Gemini system prompt: live weather (current + 7-day
+forecast, via weather.get_weather_pack, which is cached and shared with the
+Weather screen) + bundled MSP data from msp_data.json.
 
-Weather fetch fails SOFT — returns ok=False with a message — since weather
-being briefly unavailable shouldn't break the whole assistant. This is the
-ONE place a soft fallback is appropriate, unlike STT/LLM/TTS which must
-raise on failure.
+Weather fails SOFT: when it is unavailable or the farmer has not shared a
+location, the block tells the model so and forbids inventing numbers. This is
+the ONE place a soft fallback is appropriate, unlike STT/LLM/TTS which must
+raise on failure. Upstream error text never goes into the prompt.
+
+There is deliberately NO default location: answering a farmer in Telangana
+with Bengaluru weather would be worse than saying weather is not available.
 """
 
 import json
-import os
 import logging
-
-import requests
+import os
 
 logger = logging.getLogger(__name__)
 
 _MSP_DATA_PATH = os.path.join(os.path.dirname(__file__), "msp_data.json")
 
 
-def get_weather(lat: float = 12.97, lon: float = 77.59) -> dict:
-    """
-    Fetch current weather from Open-Meteo.
-
-    Returns:
-        On success: {"ok": True, "data": <Open-Meteo response dict>}
-        On failure: {"ok": False, "error": <message string>}
-    """
-    try:
-        resp = requests.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": lat,
-                "longitude": lon,
-                "current": "temperature_2m,relative_humidity_2m,precipitation,rain",
-                "timezone": "Asia/Kolkata",
-            },
-            timeout=10,
-        )
-        resp.raise_for_status()
-        return {"ok": True, "data": resp.json()}
-    except requests.RequestException as exc:
-        msg = f"Weather fetch failed: {exc}"
-        logger.warning(msg)
-        return {"ok": False, "error": msg}
-
-
 def get_msp_data() -> dict:
-    """Load and return the hardcoded MSP data from msp_data.json."""
+    """Load and return the bundled MSP data from msp_data.json."""
     with open(_MSP_DATA_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def build_context_string() -> str:
-    """
-    Combine weather + MSP data into a single labeled text block for
-    injection into the Gemini system prompt.
-    """
-    # --- Weather section ---
-    weather = get_weather()
-
-    if weather["ok"]:
-        current = weather["data"].get("current", {})
-        temp = current.get("temperature_2m", "N/A")
-        humidity = current.get("relative_humidity_2m", "N/A")
-        precipitation = current.get("precipitation", "N/A")
-        rain = current.get("rain", "N/A")
-
-        weather_text = (
-            "WEATHER (current, Bangalore area):\n"
-            f"  Temperature: {temp}°C\n"
-            f"  Humidity: {humidity}%\n"
-            f"  Precipitation: {precipitation} mm\n"
-            f"  Rain: {rain} mm"
+def _weather_section(lat: float | None, lon: float | None) -> str:
+    if lat is None or lon is None:
+        return (
+            "WEATHER: LOCATION NOT SET\n"
+            "  The farmer has not shared their location, so no local weather "
+            "is available. Do NOT guess or invent weather numbers. If they ask "
+            "about weather, tell them to set their location on the app's "
+            "Weather screen."
         )
-    else:
-        weather_text = (
+
+    from weather import get_weather_pack
+
+    try:
+        # English labels: this text is for the model, not shown to the farmer.
+        pack = get_weather_pack(lat, lon, "en")
+    except Exception as exc:
+        logger.warning("Weather for context unavailable (%s, %s): %s", lat, lon, exc)
+        return (
             "WEATHER: UNAVAILABLE\n"
-            f"  Reason: {weather['error']}\n"
             "  Do NOT guess or invent weather numbers. Tell the farmer "
             "weather data could not be fetched right now."
         )
 
-    # --- MSP section ---
-    msp = get_msp_data()
-    crops = msp.get("crops", [])
+    cur = pack.get("current", {})
+    lines = [
+        f"WEATHER (farmer's location, observed {pack.get('observed_at') or 'now'}):",
+        f"  Now: {cur.get('temperature')}°C, {cur.get('label', '')}, "
+        f"humidity {cur.get('humidity')}%, rain {cur.get('precipitation')} mm, "
+        f"wind {cur.get('wind')} km/h",
+        "  Forecast (date: condition, max/min °C, rain chance, rain mm, max wind km/h):",
+    ]
+    for day in pack.get("daily", []):
+        lines.append(
+            f"    {day.get('date')}: {day.get('label', '')}, "
+            f"{day.get('tmax')}/{day.get('tmin')}°C, "
+            f"{round(day.get('precip_prob_max', 0))}% rain chance, "
+            f"{day.get('precip_sum')} mm, {day.get('wind_max')} km/h"
+        )
+    return "\n".join(lines)
 
-    msp_lines = [
-        "MSP DATA (2024-25 season, reference prices — NOT live mandi rates):",
+
+def _msp_section() -> str:
+    msp = get_msp_data()
+    as_of = msp.get("data_as_of") or "unknown date"
+    lines = [
+        f"MSP DATA (official Minimum Support Prices, as of {as_of} — NOT live mandi rates):",
         "  Remind the farmer to verify prices at their local mandi before selling.",
     ]
-    for crop in crops:
-        msp_lines.append(
+    for crop in msp.get("crops", []):
+        season = crop.get("season", "")
+        marketing = crop.get("marketing_season")
+        season_text = f"{season}, {marketing}" if marketing else season
+        lines.append(
             f"  {crop['crop_name']} "
             f"(हिं: {crop['crop_name_hi']}, "
             f"తె: {crop['crop_name_te']}, "
             f"ಕ: {crop['crop_name_kn']}, "
             f"த: {crop['crop_name_ta']}): "
             f"₹{crop['msp_inr_per_quintal']}/quintal, "
-            f"{crop['season']}"
+            f"{season_text}"
         )
+    return "\n".join(lines)
 
-    msp_text = "\n".join(msp_lines)
 
-    return f"{weather_text}\n\n{msp_text}"
+def build_context_string(lat: float | None = None,
+                         lon: float | None = None) -> str:
+    """Combine weather + MSP data into one labeled block for the prompt."""
+    return f"{_weather_section(lat, lon)}\n\n{_msp_section()}"

@@ -1,4 +1,5 @@
 import React from "react";
+import { useLang } from "./i18n/LanguageContext.jsx";
 
 /**
  * Decode a base64-encoded UTF-8 string to its original text.
@@ -29,6 +30,7 @@ export function decodeBase64Utf8(base64Str) {
  *   - answerB64: raw base64-encoded UTF-8 string from X-Answer
  */
 export default function TranscriptView({ transcriptB64, answerB64 }) {
+  const { t } = useLang();
   const transcript = decodeBase64Utf8(transcriptB64);
   const answer = decodeBase64Utf8(answerB64);
 
@@ -42,8 +44,8 @@ export default function TranscriptView({ transcriptB64, answerB64 }) {
           <span className="w-6 h-6 rounded-full bg-surface-dark flex items-center justify-center text-xs">
             👤
           </span>
-          <span className="text-xs font-bold text-text/50 uppercase tracking-wide">
-            You asked
+          <span className="text-xs font-bold text-text/70 uppercase tracking-wide">
+            {t("response.youAsked")}
           </span>
         </div>
         <p className="text-text font-medium text-base leading-relaxed">
@@ -58,7 +60,7 @@ export default function TranscriptView({ transcriptB64, answerB64 }) {
             🌾
           </span>
           <span className="text-xs font-bold text-primary uppercase tracking-wide">
-            Kisaan Saathi says
+            {t("response.says")}
           </span>
         </div>
         <p className="text-text text-base leading-relaxed">{answer}</p>

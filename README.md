@@ -3,7 +3,7 @@
 **Regional Language Voice Assistant for Indian Farmers.**
 
 A voice-in, voice-out web app. Farmers pick their language (Telugu, Hindi,
-Kannada, or Tamil), hold a button, ask a question out loud, and hear a short
+Kannada, Tamil, or English), hold a button, ask a question out loud, and hear a short
 spoken answer grounded in live weather data and government crop price
 information.
 
@@ -24,33 +24,47 @@ information.
 ```
 Kisaan Saathi/
 ├── backend/
-│   ├── main.py            FastAPI app (POST /ask)
-│   ├── stt.py             Whisper STT (OpenAI API)
-│   ├── llm.py             Gemini LLM (gemini-2.5-flash)
-│   ├── tts.py             gTTS text-to-speech
-│   ├── context.py         Open-Meteo weather + MSP data
-│   ├── msp_data.json      Hardcoded MSP reference prices
-│   ├── requirements.txt   Pinned Python deps
-│   └── .env.example
+│   ├── main.py              FastAPI app: /ask, /weather, /weather/speech, /msp, /health
+│   ├── stt.py               Whisper STT (Groq whisper-large-v3-turbo or OpenAI whisper-1)
+│   ├── confidence.py        Rejects unreliable transcripts before they reach the AI
+│   ├── clarify_messages.py  Static "please repeat" / give-up messages (5 languages)
+│   ├── llm.py               Gemini answer + intent, with model fallback list
+│   ├── tts.py               gTTS text-to-speech
+│   ├── weather.py           Open-Meteo 7-day forecast (cached) + rule-based farming tip
+│   ├── context.py           Weather forecast + MSP block for the AI prompt
+│   ├── farm.py              My Farm profile sanitising
+│   ├── msp_data.json        Official MSP figures (update data_as_of when they change)
+│   ├── tests/               pytest suite (all external services mocked)
+│   └── .env.example         Placeholder keys only — real keys go in backend/.env
 ├── frontend/
 │   ├── src/
-│   │   ├── App.jsx            State machine (5 screens)
-│   │   ├── VoiceRecorder.jsx  Hold-to-record
-│   │   ├── LanguagePicker.jsx Bottom pill bar
-│   │   ├── AudioPlayer.jsx    Play/pause + progress
-│   │   ├── TranscriptView.jsx Base64 decode + cards
-│   │   ├── main.jsx
-│   │   └── index.css
-│   ├── public/icons/      (add PWA icons manually)
-│   ├── index.html
-│   ├── package.json       Pinned JS deps
-│   ├── vite.config.js     Vite 5 + PWA
-│   ├── tailwind.config.js Design tokens
-│   ├── postcss.config.js
+│   │   ├── App.jsx              Screen state, voice flow, follow-up conversation
+│   │   ├── api.js               Backend URL, timeouts, cancel, error codes
+│   │   ├── VoiceRecorder.jsx    Hold-to-talk mic (pointer or Space/Enter)
+│   │   ├── AudioPlayer.jsx      Play/pause + keyboard-seekable progress
+│   │   ├── farmCrops.js         Stable crop ids for My Farm
+│   │   ├── screens/             Weather, MSP, My Farm, Language, Help, Offline
+│   │   ├── components/          Header, menu, Today card, weather icons
+│   │   └── i18n/                All UI strings (te, hi, kn, ta, en)
+│   ├── public/                  PWA icons, favicon
+│   ├── scripts/check-strings.mjs  Translation parity check
+│   ├── vite.config.js           Vite 5 + PWA manifest
 │   └── .env.example
-├── .gitignore
+├── .github/workflows/ci.yml     Tests + string check + build on every push/PR
 └── README.md
 ```
+
+## Tests
+
+```bash
+cd backend && python -m pytest -q          # backend (no API keys needed)
+cd frontend && npm test                    # frontend unit tests (Vitest)
+cd frontend && npm run check:strings       # every string present in all 5 languages
+```
+
+`/ask` error responses carry a stable code (`{"detail": {"code": "stt_failed", ...}}`);
+the frontend shows the matching message in the farmer's language. Upstream error
+text is logged on the server and never sent to the client.
 
 ## Setup
 
@@ -168,15 +182,19 @@ backend's `ALLOWED_ORIGINS` on Render and redeploy the backend.
 | **CORS errors in console** | Ensure frontend runs at `http://localhost:5173` (not 127.0.0.1 or other port). Backend CORS allows both localhost and 127.0.0.1 on port 5173. |
 | **Mic not working** | Use `http://localhost:5173`, not `http://127.0.0.1:5173`. `getUserMedia` requires a secure context; `localhost` qualifies but raw IPs may not. Also check browser mic permissions. |
 | **gTTS errors** | gTTS calls Google Translate servers — it requires internet access and won't work offline. |
-| **Gemini 404 "model not found"** | Gemini model names get deprecated periodically. Check https://ai.google.dev/gemini-api/docs/models for current model names, then update `MODEL_NAME` in `backend/llm.py`. As of mid-2026, `gemini-2.5-flash` is the correct stable flash-tier model. |
+| **Gemini 404 "model not found"** | Gemini model names get deprecated periodically. `backend/llm.py` tries each name in `MODEL_CANDIDATES` in order; check https://ai.google.dev/gemini-api/docs/models and update that list if all of them fail. |
 | **`TypeError: Client.__init__() got an unexpected keyword argument 'proxies'`** | `httpx` version is too new. Pin `httpx==0.27.2` (already in requirements.txt). Run `pip install httpx==0.27.2` if upgraded accidentally. |
 | **Transcript shows as garbage/mojibake** | Backend base64-encodes UTF-8 headers; frontend decodes via `atob` → `Uint8Array` → `TextDecoder("utf-8")`. Both sides must match. |
 
 ## MSP Data Note
 
-⚠️ `backend/msp_data.json` contains **illustrative reference MSP figures**
-for the 2024-25 season. These are **not live prices**. Verify periodically
-against the official CACP/PIB announcement for production use.
+⚠️ `backend/msp_data.json` holds the **official MSPs** approved by the Union
+Cabinet: Kharif crops for marketing season 2026-27 and wheat for Rabi
+marketing season 2027-28 (`data_as_of: 2026-09-30`). They are **not live
+mandi prices**. When new MSPs are announced (Kharif around May–June, Rabi
+around October), update the figures, each crop's `marketing_season` and
+`data_as_of` (YYYY-MM-DD). The app shows an "outdated" notice once
+`data_as_of` is more than 180 days old.
 
 ## License
 
